@@ -20,6 +20,7 @@ class NeuralODE(ConfigurableModel):
         time_dependence: bool = True,
         time_length: float = 1.0,
         time_steps: int = 10,
+        solver: str = "odeint",
         solver_params: Optional[dict] = None,
         key: Optional[Union[jax.random.key, int]] = None,
     ) -> None:
@@ -29,6 +30,7 @@ class NeuralODE(ConfigurableModel):
         self.time_dependence = time_dependence
         self.time_length = time_length
         self.time_steps = time_steps
+        self.solver = solver
         self.solver_params = solver_params or {}
         self.key = create_key(key)
 
@@ -76,7 +78,18 @@ class NeuralODE(ConfigurableModel):
         y0: jax.Array,
         params: Dict[str, Any],
     ) -> jax.Array:
-        return odeint(self._wrapped_vector_field, y0, self.ts, params)[-1]
+        if self.solver == "rk4":
+            dt = self.time_length / float(max(self.time_steps, 1))
+            y = y0
+            for step in range(max(self.time_steps, 1)):
+                t = step * dt
+                k1 = self._wrapped_vector_field(y, t, params)
+                k2 = self._wrapped_vector_field(y + 0.5 * dt * k1, t + 0.5 * dt, params)
+                k3 = self._wrapped_vector_field(y + 0.5 * dt * k2, t + 0.5 * dt, params)
+                k4 = self._wrapped_vector_field(y + dt * k3, t + dt, params)
+                y = y + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            return y
+        return odeint(self._wrapped_vector_field, y0, self.ts, params, **self.solver_params)[-1]
 
     def _wrapped_vector_field(
         self,

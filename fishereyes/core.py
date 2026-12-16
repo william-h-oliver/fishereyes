@@ -151,6 +151,7 @@ class FisherEyes:
         y0: jax.Array,         # shape [N, D]
         sigma0: jax.Array,     # shape [N, D, D]
         key: Optional[Union[jax.random.key, int]] = None,
+        batch_size: Optional[int] = None,
     ) -> None:
         """
         Fit the transformation model to data.
@@ -159,6 +160,7 @@ class FisherEyes:
         - y0: Input data array of shape [N, D]
         - sigma0: Covariance matrices of shape [N, D, D]
         - key: Optional jax.random.key or integer seed for reproducibility.
+        - batch_size: Optional mini-batch size. If None or >= N, uses full-batch updates.
         """
         # === Validate inputs ===
         validate_input_data(y0, sigma0)
@@ -175,6 +177,20 @@ class FisherEyes:
         opt_state = self.opt_state
         self.loss_fn.calculate_optimal_alpha(eigvals0)
 
+        # === JIT-compiled train step ===
+        model = self.model
+        loss_fn = self.loss_fn
+        optimizer = self.optimizer
+
+        @jax.jit
+        def train_step(params, opt_state, yb, evb, evecb):
+            val, grads = loss_and_grad(model, loss_fn, params, yb, evb, evecb)
+            params, opt_state = update(optimizer, params, opt_state, grads)
+            return val, params, opt_state
+
+        n_samples = y0.shape[0]
+        use_minibatch = batch_size is not None and 0 < batch_size < n_samples
+
         # === Initialize progress bar ===
         terminal_width = shutil.get_terminal_size((80, 20)).columns
         pbar = trange(self.epochs, desc="Training", ncols=min(terminal_width, 160))
@@ -182,18 +198,27 @@ class FisherEyes:
 
         # === Training loop ===
         for epoch in pbar:
-            # Compute loss and gradients
-            epoch_loss, grads = loss_and_grad(self.model, self.loss_fn, params, y0, eigvals0, eigvecs0)
-            
-            # Update parameters and optimizer state
-            params, opt_state = update(self.optimizer, params, opt_state, grads)
+            if not use_minibatch:
+                epoch_loss, params, opt_state = train_step(params, opt_state, y0, eigvals0, eigvecs0)
+            else:
+                key, subkey = jax.random.split(key)
+                perm = jax.random.permutation(subkey, n_samples)
+                n_batches = n_samples // batch_size
+                batch_losses = []
+                for b in range(n_batches):
+                    idx = perm[b * batch_size : (b + 1) * batch_size]
+                    bloss, params, opt_state = train_step(
+                        params, opt_state, y0[idx], eigvals0[idx], eigvecs0[idx]
+                    )
+                    batch_losses.append(bloss)
+                epoch_loss = jnp.mean(jnp.stack(batch_losses))
             
             # Store loss history
             self.loss_history.append(epoch_loss)
 
             # Update progress bar
             pbar.set_description(f"Epoch {epoch+1:03d}")
-            pbar.set_postfix_str(f"loss = {epoch_loss:.6f}, rel_loss = {100 * epoch_loss / reference_loss:.1f}%")
+            pbar.set_postfix_str(f"loss = {float(epoch_loss):.6f}, rel_loss = {100 * float(epoch_loss / reference_loss):.1f}%")
 
         # === Finalize training ===
         self.model.set_parameters(params)
@@ -203,6 +228,7 @@ class FisherEyes:
         self,
         y0: jax.Array,         # shape [N, D]
         sigma0: jax.Array,     # shape [N, D, D]
+        batch_size: Optional[int] = None,
     ) -> jax.Array:
         """
         Predict the transformed data.
@@ -210,6 +236,7 @@ class FisherEyes:
         Parameters:
         - y0: Input data array of shape [N, D]
         - sigma0: Covariance matrices of shape [N, D, D]
+        - batch_size: Optional chunk size for memory-safe batched inference.
 
         Returns:
         - Transformed data array of shape [N, D]
@@ -218,16 +245,52 @@ class FisherEyes:
         # === Validate inputs ===
         validate_input_data(y0, sigma0)
 
-        # === Transform point data ===
         params = self.model.parameters()
-        y1 = self.model(y0, params)
+        model = self.model
 
-        # === Compute Jacobians ===
-        def single_jac(y):
-            return jax.jacrev(lambda x: self.model(x, params))(y)  # shape (D, D)
-        J = jax.vmap(single_jac)(y0)  # shape (N, D, D)
+        @jax.jit
+        def _predict_batch(yb, sb):
+            y1_b = model(yb, params)
+            def single_jac(y):
+                return jax.jacrev(lambda x: model(x, params))(y)  # shape (D, D)
+            J = jax.vmap(single_jac)(yb)  # shape (B, D, D)
+            # Push-forward covariance: Sigma1 = J @ Sigma0 @ J^T
+            s1_b = jnp.einsum('nid,ndk,njk->nij', J, sb, J)
+            return y1_b, s1_b
 
-        # === Transform covariance matrices ===
-        sigma1 = jnp.einsum('nid,ndk,njd->nij', J, sigma0, J) # shape (N, D, D)
-        
-        return y1, sigma1
+        n_samples = y0.shape[0]
+        if batch_size is None or batch_size >= n_samples:
+            return _predict_batch(y0, sigma0)
+
+        y1_chunks, s1_chunks = [], []
+        for start in range(0, n_samples, batch_size):
+            end = min(start + batch_size, n_samples)
+            y1_b, s1_b = _predict_batch(y0[start:end], sigma0[start:end])
+            y1_chunks.append(y1_b)
+            s1_chunks.append(s1_b)
+        return jnp.concatenate(y1_chunks, axis=0), jnp.concatenate(s1_chunks, axis=0)
+
+    def transform(
+        self,
+        y0: jax.Array,
+        batch_size: Optional[int] = None,
+    ) -> jax.Array:
+        """Transform point coordinates without computing push-forward Jacobians."""
+        if not isinstance(y0, jax.Array) or y0.ndim != 2:
+            raise ValueError("Expected y0 to be a 2D jax.Array of shape [N, D].")
+        params = self.model.parameters()
+        model = self.model
+
+        @jax.jit
+        def _fwd_batch(yb):
+            return model(yb, params)
+
+        n_samples = y0.shape[0]
+        if batch_size is None or batch_size >= n_samples:
+            return _fwd_batch(y0)
+
+        chunks = []
+        for start in range(0, n_samples, batch_size):
+            end = min(start + batch_size, n_samples)
+            chunks.append(_fwd_batch(y0[start:end]))
+        return jnp.concatenate(chunks, axis=0)
