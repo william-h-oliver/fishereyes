@@ -86,3 +86,34 @@ def test_predict(
     # Assert that the transformed covariance matrices are positive semi-definite
     eigvals = jnp.linalg.eigvalsh(sigma1)
     assert jnp.all(eigvals >= 0), "Transformed covariance matrices should be positive semi-definite"
+
+
+def test_predict_exact_pushforward_anisotropic(
+    dummy_fishereyes: FisherEyes,
+) -> None:
+    """Verify predict() returns exact J @ Sigma0 @ J^T for correlated non-diagonal covariances."""
+    k1, k2 = jax.random.split(jax.random.key(7))
+    N, D = 6, 2
+    y0 = jax.random.normal(k1, (N, D))
+    A = jax.random.normal(k2, (N, D, D))
+    sigma0 = jnp.einsum("nij,nkj->nik", A, A) + 0.25 * jnp.eye(D)
+
+    y1, sigma1 = dummy_fishereyes.predict(y0, sigma0)
+    params = dummy_fishereyes.model.parameters()
+    J = jax.vmap(jax.jacrev(lambda x: dummy_fishereyes.model(x, params)))(y0)
+    sigma1_exact = jnp.einsum("nid,ndk,njk->nij", J, sigma0, J)
+    assert jnp.allclose(sigma1, sigma1_exact, rtol=1e-5, atol=1e-5)
+    assert jnp.allclose(y1, dummy_fishereyes.transform(y0, batch_size=2), rtol=1e-6, atol=1e-6)
+    y1_b, s1_b = dummy_fishereyes.predict(y0, sigma0, batch_size=2)
+    assert jnp.allclose(y1_b, y1, rtol=1e-6, atol=1e-6)
+    assert jnp.allclose(s1_b, sigma1, rtol=1e-6, atol=1e-6)
+
+
+def test_fit_minibatch_runs(
+    dummy_fishereyes: FisherEyes,
+    dummy_data: Tuple[jax.Array, jax.Array],
+    key: jax.random.key,
+) -> None:
+    y0, sigma0 = dummy_data
+    dummy_fishereyes.fit(y0, sigma0, key=key, batch_size=4)
+    assert len(dummy_fishereyes.loss_history) == dummy_fishereyes.epochs

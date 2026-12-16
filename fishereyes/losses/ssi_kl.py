@@ -41,11 +41,13 @@ class SymmetrizedScaleInvariantKL(ConfigurableLoss):
         # Transform the Jacobian to the eigenspace of sigma0
         J_tilde = jnp.einsum('nij,njk->nik', J, eigvecs)
 
-        # Forward trace
-        row_norms_squared = jnp.sum(J_tilde**2, axis=2)
-        sum_trace_C = jnp.sum(eigvals * row_norms_squared)
+        # Forward trace: Tr(J Sigma0 J^T) = Tr(J_tilde diag(eigvals) J_tilde^T)
+        # = sum_{i,k} eigvals_k * J_tilde_{i,k}^2  (sum over output dim i -> axis=1)
+        col_norms_squared = jnp.sum(J_tilde**2, axis=1)
+        sum_trace_C = jnp.sum(eigvals * col_norms_squared)
 
-        # Inverse trace
+        # Inverse trace: Tr((J Sigma0 J^T)^-1) = Tr(diag(eigvals^-1) J_tilde^-1 J_tilde^-T)
+        # = sum_{k,j} (J_tilde^-1)_{k,j}^2 / eigvals_k  (sum over output dim j -> axis=2)
         J_tilde_inv = jnp.linalg.inv(J_tilde)
         row_norms_inv_squared = jnp.sum(J_tilde_inv**2, axis=2)
         sum_trace_Cinv = jnp.sum(row_norms_inv_squared / eigvals)
